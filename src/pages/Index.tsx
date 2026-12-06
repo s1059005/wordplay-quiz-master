@@ -1,5 +1,5 @@
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { useBgMusic } from "@/hooks/useBgMusic";
 import FileUploader from "@/components/FileUploader";
 import QuizSettings from "@/components/QuizSettings";
@@ -15,20 +15,28 @@ import { Progress } from "@/components/ui/progress";
 import StoryPlayer from "@/components/StoryPlayer";
 import SpiritCodex from "@/components/SpiritCodex";
 import VocabManager from "@/components/VocabManager";
+import { fetchCloudUsers, saveCloudUsers } from "@/utils/cloudSync";
+import { Cloud, RefreshCw, AlertTriangle } from "lucide-react";
+import { toast } from "sonner";
 
-
-// Local storage key for users
-const USERS_STORAGE_KEY = "wordplay-quiz-users";
 
 const Index = () => {
   const [users, setUsers] = useState<User[]>([]);
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
-  const [isInitialized, setIsInitialized] = useState<boolean>(false);
+  const [isCloudLoaded, setIsCloudLoaded] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
   const [quizState, setQuizState] = useState<QuizState | null>(null);
   const [showHistory, setShowHistory] = useState<boolean>(false);
   const [showStoryPlayer, setShowStoryPlayer] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'home' | 'codex' | 'manage'>('home');
   const [dismissedCompletion, setDismissedCompletion] = useState<boolean>(false);
+
+  const usersRef = useRef<User[]>(users);
+  usersRef.current = users;
+  const skipNextSaveRef = useRef<boolean>(true);
+  const hasUnsavedRef = useRef<boolean>(false);
+  const saveTimerRef = useRef<number | null>(null);
 
 
   // 背景音樂控制
@@ -53,51 +61,87 @@ const Index = () => {
     }
   }, [quizState, showHistory, activeTab, playBgm, stopBgm, bgmMuted]);
 
-  // Initialize users from local storage
-  useEffect(() => {
-    const storedUsers = localStorage.getItem(USERS_STORAGE_KEY);
-    if (storedUsers) {
-      try {
-        const parsedUsers = JSON.parse(storedUsers);
-
-        // Ensure each user has a quizHistory and wordScores (for backward compatibility)
-        const updatedUsers = parsedUsers.map((user: User) => {
-          // Migrate old passedWordIds to wordScores
-          let wordScores = user.wordScores || {};
-          if (!user.wordScores && user.passedWordIds && user.passedWordIds.length > 0) {
-            wordScores = {};
-            user.passedWordIds.forEach((id: string) => {
-              wordScores[id] = 0; // 已通過的給 0 分
-            });
-          }
-          return {
-            ...user,
-            quizHistory: user.quizHistory || [],
-            wordScores,
-            passCount: user.passCount || 0,
-            hasCountedThisPass: user.hasCountedThisPass || false
-          };
-        });
-
-        setUsers(updatedUsers);
-
-        // Auto-select first user if available
-        if (updatedUsers.length > 0 && !selectedUserId) {
-          setSelectedUserId(updatedUsers[0].id);
-        }
-      } catch (error) {
-        console.error("Error parsing stored users:", error);
-      }
+  // 從 Cloudflare D1 載入所有玩家資料
+  const loadFromCloud = useCallback(async () => {
+    setLoadError(null);
+    try {
+      const cloudUsers = await fetchCloudUsers();
+      skipNextSaveRef.current = true;
+      setUsers(cloudUsers);
+      setSelectedUserId((prev) => {
+        if (prev && cloudUsers.some((u) => u.id === prev)) return prev;
+        return cloudUsers.length > 0 ? cloudUsers[0].id : null;
+      });
+      setIsCloudLoaded(true);
+      setSaveStatus('saved');
+    } catch (error) {
+      console.error("Error loading users from cloud:", error);
+      setLoadError(error instanceof Error ? error.message : "無法連線到雲端資料庫");
     }
-    setIsInitialized(true);
   }, []);
 
-  // Save users to local storage whenever they change
   useEffect(() => {
-    if (isInitialized) {
-      localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(users));
+    loadFromCloud();
+  }, [loadFromCloud]);
+
+  // 立即將目前 users 寫入雲端
+  const flushToCloud = useCallback(async (keepalive = false) => {
+    if (!isCloudLoaded) return;
+    setSaveStatus('saving');
+    try {
+      await saveCloudUsers(usersRef.current, keepalive);
+      hasUnsavedRef.current = false;
+      setSaveStatus('saved');
+    } catch (error) {
+      console.error("Error saving users to cloud:", error);
+      setSaveStatus('error');
+      if (!keepalive) {
+        toast.error("雲端儲存失敗，請點選左上角重試。");
+      }
     }
-  }, [users, isInitialized]);
+  }, [isCloudLoaded]);
+
+  // 資料變動時自動儲存至 Cloudflare D1（防抖動 600ms）
+  useEffect(() => {
+    if (!isCloudLoaded) return;
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
+
+    hasUnsavedRef.current = true;
+    setSaveStatus('saving');
+
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      flushToCloud(false);
+    }, 600);
+
+    return () => {
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
+  }, [users, isCloudLoaded, flushToCloud]);
+
+  // 切到背景或關閉分頁前立即補送尚未寫入的變更
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === "hidden" && hasUnsavedRef.current) {
+        if (saveTimerRef.current) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        flushToCloud(true);
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => document.removeEventListener("visibilitychange", handleVisibility);
+  }, [flushToCloud]);
 
   const handleAddUser = (name: string) => {
     const newUser: User = {
@@ -141,8 +185,8 @@ const Index = () => {
 
     // Update the selected user's words and file information,
     // and clear wordScores so old quiz progress is removed from localStorage
-    setUsers(prev => {
-      const updatedUsers = prev.map(user => {
+    setUsers(prev =>
+      prev.map(user => {
         if (user.id === selectedUserId) {
           return {
             ...user,
@@ -159,11 +203,8 @@ const Index = () => {
           };
         }
         return user;
-      });
-      // 立即寫入 localStorage，確保舊進度資料完全清除
-      localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(updatedUsers));
-      return updatedUsers;
-    });
+      })
+    );
 
     // Reset quiz state when new words are loaded
     setQuizState(null);
@@ -173,8 +214,8 @@ const Index = () => {
 
   const handleUpdateCompletionMessages = (message1: string, message2: string) => {
     if (!selectedUserId) return;
-    setUsers(prev => {
-      const updatedUsers = prev.map(user => {
+    setUsers(prev =>
+      prev.map(user => {
         if (user.id === selectedUserId) {
           return {
             ...user,
@@ -183,17 +224,14 @@ const Index = () => {
           };
         }
         return user;
-      });
-      // 立即寫入 localStorage 確保資料不遺失
-      localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(updatedUsers));
-      return updatedUsers;
-    });
+      })
+    );
   };
 
   const handleUpdateWords = (updatedWords: VocabWord[]) => {
     if (!selectedUserId) return;
-    setUsers(prev => {
-      const updatedUsers = prev.map(user => {
+    setUsers(prev =>
+      prev.map(user => {
         if (user.id === selectedUserId) {
           return {
             ...user,
@@ -201,11 +239,8 @@ const Index = () => {
           };
         }
         return user;
-      });
-      // 立即寫入 localStorage 確保資料不遺失
-      localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(updatedUsers));
-      return updatedUsers;
-    });
+      })
+    );
   };
 
 
@@ -284,24 +319,18 @@ const Index = () => {
         fileName: users.find(u => u.id === selectedUserId)?.lastFileUpload?.fileName
       };
 
-      // Add the quiz result to the user's history and save to localStorage
-      setUsers(prev => {
-        const updatedUsers = prev.map(user => {
+      // Add the quiz result to the user's history
+      setUsers(prev =>
+        prev.map(user => {
           if (user.id === selectedUserId) {
-            const updatedUser = {
+            return {
               ...user,
               quizHistory: [...(user.quizHistory || []), quizResult]
             };
-            return updatedUser;
           }
           return user;
-        });
-
-        // Immediately update localStorage with the new quiz history
-        localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(updatedUsers));
-
-        return updatedUsers;
-      });
+        })
+      );
     }
 
     setQuizState(null);
@@ -351,8 +380,8 @@ const Index = () => {
   // 監聽並在通關時累計通關次數 passCount
   useEffect(() => {
     if (selectedUser && isAllWordsPassed && !selectedUser.hasCountedThisPass) {
-      setUsers(prev => {
-        const updatedUsers = prev.map(user => {
+      setUsers(prev =>
+        prev.map(user => {
           if (user.id === selectedUserId) {
             return {
               ...user,
@@ -361,10 +390,8 @@ const Index = () => {
             };
           }
           return user;
-        });
-        localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(updatedUsers));
-        return updatedUsers;
-      });
+        })
+      );
     }
   }, [isAllWordsPassed, selectedUserId, selectedUser?.hasCountedThisPass]);
 
@@ -385,6 +412,50 @@ const Index = () => {
   return (
     <div className="min-h-screen flex flex-col bg-background text-foreground">
       <header className="pt-8 pb-6 px-4 bg-black/40 border-b-4 border-primary relative">
+        {/* 雲端資料庫狀態指示 */}
+        <button
+          onClick={() => {
+            if (saveStatus === 'error') {
+              flushToCloud(false);
+            } else if (loadError) {
+              loadFromCloud();
+            }
+          }}
+          title={
+            saveStatus === 'error'
+              ? "雲端儲存失敗，點此重試"
+              : saveStatus === 'saving'
+              ? "正在儲存至雲端..."
+              : "資料已自動保存於雲端"
+          }
+          className={`absolute top-4 left-4 h-9 px-2.5 flex items-center gap-1.5 border-2 bg-black/60 rounded font-pixel text-[9px] transition-colors ${
+            saveStatus === 'error' || loadError
+              ? "border-red-400 text-red-300 hover:bg-red-500/20 cursor-pointer animate-pulse"
+              : saveStatus === 'saving'
+              ? "border-primary text-primary cursor-default"
+              : "border-green-500/70 text-green-400 cursor-default"
+          }`}
+        >
+          {saveStatus === 'saving' || (!isCloudLoaded && !loadError) ? (
+            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+          ) : saveStatus === 'error' || loadError ? (
+            <AlertTriangle className="w-3.5 h-3.5" />
+          ) : (
+            <Cloud className="w-3.5 h-3.5" />
+          )}
+          <span className="hidden sm:inline">
+            {loadError
+              ? "連線失敗"
+              : !isCloudLoaded
+              ? "載入中"
+              : saveStatus === 'saving'
+              ? "儲存中"
+              : saveStatus === 'error'
+              ? "重試儲存"
+              : "雲端已存"}
+          </span>
+        </button>
+
         {/* 音樂開關 */}
         <button
           onClick={toggleBgm}
@@ -459,8 +530,25 @@ const Index = () => {
       )}
 
       <main className="flex-1 container max-w-4xl px-4 pb-12">
-        {/* 圖鑑分頁 */}
-        {activeTab === 'codex' && selectedUser && !quizState && !showHistory ? (
+        {!isCloudLoaded ? (
+          <div className="max-w-md mx-auto mt-12 p-8 retro-border text-center space-y-4">
+            {loadError ? (
+              <>
+                <AlertTriangle className="w-10 h-10 text-red-400 mx-auto" />
+                <p className="font-pixel text-xs text-red-400">無法連線至雲端資料庫</p>
+                <p className="font-vt323 text-lg text-primary/70">{loadError}</p>
+                <button onClick={loadFromCloud} className="retro-button text-xs px-6 py-2">
+                  重新連線 [RETRY]
+                </button>
+              </>
+            ) : (
+              <>
+                <RefreshCw className="w-10 h-10 text-primary mx-auto animate-spin" />
+                <p className="font-pixel text-xs text-primary">載入雲端冒險紀錄中...</p>
+              </>
+            )}
+          </div>
+        ) : activeTab === 'codex' && selectedUser && !quizState && !showHistory ? (
           <SpiritCodex
             words={selectedUser.words}
             wordScores={selectedUser.wordScores}

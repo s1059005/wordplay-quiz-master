@@ -1,0 +1,9 @@
+name = "wordplay-sync-api"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "wordplay-sync-db"
+database_id = "85e916f5-09d4-456e-acbe-5016b7d94f57"
