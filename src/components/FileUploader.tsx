@@ -26,7 +26,20 @@ const FileUploader: React.FC<FileUploaderProps> = ({ onWordsLoaded, selectedUser
   const [completionMessage1Input, setCompletionMessage1Input] = useState<string>("");
   const [completionMessage2Input, setCompletionMessage2Input] = useState<string>("");
 
+  const MAX_FILE_SIZE_BYTES = 1 * 1024 * 1024; // 1MB
+
   const handleFileChange = (file: File) => {
+    const ext = file.name.toLowerCase().split(".").pop() || "";
+    if (ext !== "csv" && ext !== "txt") {
+      toast.error("僅支援 .csv 或 .txt 格式的單字檔案");
+      return;
+    }
+
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      toast.error("檔案過大（上限 1 MB），請確認選擇了正確的單字表");
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = (e) => {
       try {

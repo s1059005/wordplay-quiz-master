@@ -15,14 +15,26 @@ import { Progress } from "@/components/ui/progress";
 import StoryPlayer from "@/components/StoryPlayer";
 import SpiritCodex from "@/components/SpiritCodex";
 import VocabManager from "@/components/VocabManager";
-import { fetchCloudUsers, saveCloudUsers } from "@/utils/cloudSync";
-import { Cloud, RefreshCw, AlertTriangle } from "lucide-react";
+import {
+  fetchCloudUsers,
+  saveCloudUsers,
+  loadAccessPin,
+  saveAccessPin,
+  clearAccessPin,
+  UnauthorizedError,
+} from "@/utils/cloudSync";
+import { Cloud, RefreshCw, AlertTriangle, Lock } from "lucide-react";
 import { toast } from "sonner";
 
 
 const Index = () => {
   const [users, setUsers] = useState<User[]>([]);
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
+  const [accessPin, setAccessPin] = useState<string>(() => loadAccessPin());
+  const [pinInput, setPinInput] = useState<string>("");
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [isVerifyingPin, setIsVerifyingPin] = useState<boolean>(false);
+  const [needsPin, setNeedsPin] = useState<boolean>(() => !loadAccessPin());
   const [isCloudLoaded, setIsCloudLoaded] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
@@ -34,6 +46,8 @@ const Index = () => {
 
   const usersRef = useRef<User[]>(users);
   usersRef.current = users;
+  const accessPinRef = useRef<string>(accessPin);
+  accessPinRef.current = accessPin;
   const skipNextSaveRef = useRef<boolean>(true);
   const hasUnsavedRef = useRef<boolean>(false);
   const saveTimerRef = useRef<number | null>(null);
@@ -62,10 +76,23 @@ const Index = () => {
   }, [quizState, showHistory, activeTab, playBgm, stopBgm, bgmMuted]);
 
   // 從 Cloudflare D1 載入所有玩家資料
-  const loadFromCloud = useCallback(async () => {
+  const loadFromCloud = useCallback(async (pinToUse?: string) => {
+    const pin = (pinToUse ?? accessPinRef.current).trim();
+    if (!pin) {
+      setNeedsPin(true);
+      return;
+    }
+
     setLoadError(null);
+    setPinError(null);
+    setIsVerifyingPin(true);
+
     try {
-      const cloudUsers = await fetchCloudUsers();
+      const cloudUsers = await fetchCloudUsers(pin);
+      saveAccessPin(pin);
+      accessPinRef.current = pin;
+      setAccessPin(pin);
+      setNeedsPin(false);
       skipNextSaveRef.current = true;
       setUsers(cloudUsers);
       setSelectedUserId((prev) => {
@@ -75,24 +102,57 @@ const Index = () => {
       setIsCloudLoaded(true);
       setSaveStatus('saved');
     } catch (error) {
-      console.error("Error loading users from cloud:", error);
-      setLoadError(error instanceof Error ? error.message : "無法連線到雲端資料庫");
+      if (error instanceof UnauthorizedError) {
+        clearAccessPin();
+        accessPinRef.current = "";
+        setAccessPin("");
+        setIsCloudLoaded(false);
+        setNeedsPin(true);
+        if (pinToUse !== undefined) {
+          setPinError("通行密碼錯誤，請再試一次");
+        }
+      } else {
+        console.error("Error loading users from cloud:", error);
+        setLoadError(error instanceof Error ? error.message : "無法連線到雲端資料庫");
+      }
+    } finally {
+      setIsVerifyingPin(false);
     }
   }, []);
 
   useEffect(() => {
-    loadFromCloud();
+    if (accessPinRef.current) {
+      loadFromCloud(accessPinRef.current);
+    }
   }, [loadFromCloud]);
+
+  const handlePinSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pinInput.trim()) {
+      setPinError("請輸入通行密碼");
+      return;
+    }
+    loadFromCloud(pinInput.trim());
+  };
 
   // 立即將目前 users 寫入雲端
   const flushToCloud = useCallback(async (keepalive = false) => {
-    if (!isCloudLoaded) return;
+    if (!isCloudLoaded || !accessPinRef.current) return;
     setSaveStatus('saving');
     try {
-      await saveCloudUsers(usersRef.current, keepalive);
+      await saveCloudUsers(usersRef.current, accessPinRef.current, keepalive);
       hasUnsavedRef.current = false;
       setSaveStatus('saved');
     } catch (error) {
+      if (error instanceof UnauthorizedError) {
+        clearAccessPin();
+        accessPinRef.current = "";
+        setAccessPin("");
+        setIsCloudLoaded(false);
+        setNeedsPin(true);
+        setPinError("通行密碼已變更或失效，請重新輸入");
+        return;
+      }
       console.error("Error saving users to cloud:", error);
       setSaveStatus('error');
       if (!keepalive) {
@@ -413,48 +473,50 @@ const Index = () => {
     <div className="min-h-screen flex flex-col bg-background text-foreground">
       <header className="pt-8 pb-6 px-4 bg-black/40 border-b-4 border-primary relative">
         {/* 雲端資料庫狀態指示 */}
-        <button
-          onClick={() => {
-            if (saveStatus === 'error') {
-              flushToCloud(false);
-            } else if (loadError) {
-              loadFromCloud();
+        {!needsPin && (
+          <button
+            onClick={() => {
+              if (saveStatus === 'error') {
+                flushToCloud(false);
+              } else if (loadError) {
+                loadFromCloud();
+              }
+            }}
+            title={
+              saveStatus === 'error'
+                ? "雲端儲存失敗，點此重試"
+                : saveStatus === 'saving'
+                ? "正在儲存至雲端..."
+                : "資料已自動保存於雲端"
             }
-          }}
-          title={
-            saveStatus === 'error'
-              ? "雲端儲存失敗，點此重試"
-              : saveStatus === 'saving'
-              ? "正在儲存至雲端..."
-              : "資料已自動保存於雲端"
-          }
-          className={`absolute top-4 left-4 h-9 px-2.5 flex items-center gap-1.5 border-2 bg-black/60 rounded font-pixel text-[9px] transition-colors ${
-            saveStatus === 'error' || loadError
-              ? "border-red-400 text-red-300 hover:bg-red-500/20 cursor-pointer animate-pulse"
-              : saveStatus === 'saving'
-              ? "border-primary text-primary cursor-default"
-              : "border-green-500/70 text-green-400 cursor-default"
-          }`}
-        >
-          {saveStatus === 'saving' || (!isCloudLoaded && !loadError) ? (
-            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-          ) : saveStatus === 'error' || loadError ? (
-            <AlertTriangle className="w-3.5 h-3.5" />
-          ) : (
-            <Cloud className="w-3.5 h-3.5" />
-          )}
-          <span className="hidden sm:inline">
-            {loadError
-              ? "連線失敗"
-              : !isCloudLoaded
-              ? "載入中"
-              : saveStatus === 'saving'
-              ? "儲存中"
-              : saveStatus === 'error'
-              ? "重試儲存"
-              : "雲端已存"}
-          </span>
-        </button>
+            className={`absolute top-4 left-4 h-9 px-2.5 flex items-center gap-1.5 border-2 bg-black/60 rounded font-pixel text-[9px] transition-colors ${
+              saveStatus === 'error' || loadError
+                ? "border-red-400 text-red-300 hover:bg-red-500/20 cursor-pointer animate-pulse"
+                : saveStatus === 'saving'
+                ? "border-primary text-primary cursor-default"
+                : "border-green-500/70 text-green-400 cursor-default"
+            }`}
+          >
+            {saveStatus === 'saving' || (!isCloudLoaded && !loadError) ? (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            ) : saveStatus === 'error' || loadError ? (
+              <AlertTriangle className="w-3.5 h-3.5" />
+            ) : (
+              <Cloud className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden sm:inline">
+              {loadError
+                ? "連線失敗"
+                : !isCloudLoaded
+                ? "載入中"
+                : saveStatus === 'saving'
+                ? "儲存中"
+                : saveStatus === 'error'
+                ? "重試儲存"
+                : "雲端已存"}
+            </span>
+          </button>
+        )}
 
         {/* 音樂開關 */}
         <button
@@ -530,14 +592,50 @@ const Index = () => {
       )}
 
       <main className="flex-1 container max-w-4xl px-4 pb-12">
-        {!isCloudLoaded ? (
+        {needsPin ? (
+          <div className="max-w-md mx-auto mt-12 p-8 retro-border text-center space-y-5">
+            <Lock className="w-10 h-10 text-primary mx-auto" />
+            <div className="space-y-2">
+              <h2 className="font-pixel text-sm text-primary">冒險者通行密碼</h2>
+              <p className="font-vt323 text-xl text-primary/70">
+                首次在此裝置登入請輸入通行密碼，驗證後將自動記住
+              </p>
+            </div>
+            <form onSubmit={handlePinSubmit} className="space-y-4">
+              <input
+                type="password"
+                inputMode="numeric"
+                value={pinInput}
+                onChange={(e) => {
+                  setPinInput(e.target.value);
+                  if (pinError) setPinError(null);
+                }}
+                placeholder="請輸入密碼..."
+                autoFocus
+                autoComplete="current-password"
+                disabled={isVerifyingPin}
+                className="w-full retro-input text-center text-3xl tracking-widest py-3"
+              />
+              {pinError && (
+                <p className="font-vt323 text-lg text-red-400">⚠️ {pinError}</p>
+              )}
+              <button
+                type="submit"
+                disabled={isVerifyingPin}
+                className="w-full retro-button py-3 text-xs disabled:opacity-50"
+              >
+                {isVerifyingPin ? "驗證中..." : "進入冒險 [UNLOCK]"}
+              </button>
+            </form>
+          </div>
+        ) : !isCloudLoaded ? (
           <div className="max-w-md mx-auto mt-12 p-8 retro-border text-center space-y-4">
             {loadError ? (
               <>
                 <AlertTriangle className="w-10 h-10 text-red-400 mx-auto" />
                 <p className="font-pixel text-xs text-red-400">無法連線至雲端資料庫</p>
                 <p className="font-vt323 text-lg text-primary/70">{loadError}</p>
-                <button onClick={loadFromCloud} className="retro-button text-xs px-6 py-2">
+                <button onClick={() => loadFromCloud()} className="retro-button text-xs px-6 py-2">
                   重新連線 [RETRY]
                 </button>
               </>

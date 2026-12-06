@@ -3,8 +3,8 @@
  *
  * 端點：
  * - GET /health      健康檢查
- * - GET /api/users   取得所有玩家與單字進度
- * - PUT /api/users   儲存所有玩家與單字進度
+ * - GET /api/users   取得所有玩家與單字進度（需 X-Access-Pin）
+ * - PUT /api/users   儲存所有玩家與單字進度（需 X-Access-Pin）
  */
 
 const ALLOWED_ORIGINS = new Set([
@@ -17,6 +17,8 @@ const ALLOWED_ORIGINS = new Set([
 
 const DEFAULT_SPACE_KEY = 'default';
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2MB 上限
+const MAX_USERS = 50;
+const MAX_WORDS_PER_USER = 5000;
 
 function buildCorsHeaders(request) {
   const origin = request.headers.get('Origin') || '';
@@ -24,7 +26,7 @@ function buildCorsHeaders(request) {
   return {
     'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, PUT, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Access-Pin',
     'Access-Control-Max-Age': '86400',
     'Vary': 'Origin',
   };
@@ -39,6 +41,38 @@ function jsonResponse(body, status, corsHeaders) {
       ...corsHeaders,
     },
   });
+}
+
+/** 常數時間字串比對（避免時序攻擊） */
+function timingSafeEqual(a, b) {
+  const enc = new TextEncoder();
+  const bufA = enc.encode(a);
+  const bufB = enc.encode(b);
+  if (bufA.length !== bufB.length) return false;
+  let diff = 0;
+  for (let i = 0; i < bufA.length; i++) {
+    diff |= bufA[i] ^ bufB[i];
+  }
+  return diff === 0;
+}
+
+/** 驗證 users 陣列基本結構與數量上限 */
+function validateUsersPayload(users) {
+  if (!Array.isArray(users)) return 'Body must contain a users array';
+  if (users.length > MAX_USERS) return `Too many users (max ${MAX_USERS})`;
+  for (const u of users) {
+    if (!u || typeof u !== 'object') return 'Invalid user item';
+    if (typeof u.id !== 'string' || u.id.length === 0 || u.id.length > 128) {
+      return 'Invalid user id';
+    }
+    if (typeof u.name !== 'string' || u.name.length === 0 || u.name.length > 64) {
+      return 'Invalid user name';
+    }
+    if (u.words !== undefined && (!Array.isArray(u.words) || u.words.length > MAX_WORDS_PER_USER)) {
+      return `Invalid words list (max ${MAX_WORDS_PER_USER})`;
+    }
+  }
+  return null;
 }
 
 export default {
@@ -57,6 +91,18 @@ export default {
 
     if (url.pathname !== '/api/users') {
       return jsonResponse({ error: 'Not Found' }, 404, corsHeaders);
+    }
+
+    // 驗證通行密碼（從 Cloudflare Worker Secret 讀取）
+    const expectedPin = typeof env.ACCESS_PIN === 'string' ? env.ACCESS_PIN.trim() : '';
+    if (!expectedPin) {
+      console.error('ACCESS_PIN secret is not configured');
+      return jsonResponse({ error: 'Server authentication not configured' }, 503, corsHeaders);
+    }
+
+    const providedPin = (request.headers.get('X-Access-Pin') || '').trim();
+    if (!providedPin || !timingSafeEqual(providedPin, expectedPin)) {
+      return jsonResponse({ error: 'Unauthorized' }, 401, corsHeaders);
     }
 
     try {
@@ -102,8 +148,9 @@ export default {
           return jsonResponse({ error: 'Invalid JSON body' }, 400, corsHeaders);
         }
 
-        if (!payload || !Array.isArray(payload.users)) {
-          return jsonResponse({ error: 'Body must contain a users array' }, 400, corsHeaders);
+        const validationError = validateUsersPayload(payload?.users);
+        if (validationError) {
+          return jsonResponse({ error: validationError }, 400, corsHeaders);
         }
 
         const now = Date.now();
@@ -124,11 +171,8 @@ export default {
 
       return jsonResponse({ error: 'Method Not Allowed' }, 405, corsHeaders);
     } catch (err) {
-      return jsonResponse(
-        { error: 'Internal Server Error', detail: err instanceof Error ? err.message : String(err) },
-        500,
-        corsHeaders
-      );
+      console.error('Worker API error:', err);
+      return jsonResponse({ error: 'Internal Server Error' }, 500, corsHeaders);
     }
   },
 };
