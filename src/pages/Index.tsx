@@ -15,26 +15,46 @@ import { Progress } from "@/components/ui/progress";
 import StoryPlayer from "@/components/StoryPlayer";
 import SpiritCodex from "@/components/SpiritCodex";
 import VocabManager from "@/components/VocabManager";
+import StorageModeMenu from "@/components/StorageModeMenu";
 import {
+  StorageMode,
   fetchCloudUsers,
   saveCloudUsers,
   loadAccessPin,
   saveAccessPin,
   clearAccessPin,
+  loadStorageMode,
+  saveStorageMode,
+  loadLocalUsers,
+  saveLocalUsers,
   UnauthorizedError,
 } from "@/utils/cloudSync";
-import { Cloud, RefreshCw, AlertTriangle, Lock } from "lucide-react";
+import { RefreshCw, AlertTriangle, Lock, HardDrive, Cloud } from "lucide-react";
 import { toast } from "sonner";
 
 
 const Index = () => {
-  const [users, setUsers] = useState<User[]>([]);
-  const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
-  const [accessPin, setAccessPin] = useState<string>(() => loadAccessPin());
+  const [initialConfig] = useState(() => {
+    const mode = loadStorageMode();
+    const pin = loadAccessPin();
+    const localUsers = mode === "local" ? loadLocalUsers() : [];
+    return {
+      mode,
+      pin,
+      localUsers,
+      initialSelectedUserId: localUsers.length > 0 ? localUsers[0].id : null,
+    };
+  });
+
+  const [storageMode, setStorageMode] = useState<StorageMode>(initialConfig.mode);
+  const [users, setUsers] = useState<User[]>(initialConfig.localUsers);
+  const [selectedUserId, setSelectedUserId] = useState<string | null>(initialConfig.initialSelectedUserId);
+  const [accessPin, setAccessPin] = useState<string>(initialConfig.pin);
   const [pinInput, setPinInput] = useState<string>("");
   const [pinError, setPinError] = useState<string | null>(null);
   const [isVerifyingPin, setIsVerifyingPin] = useState<boolean>(false);
-  const [needsPin, setNeedsPin] = useState<boolean>(() => !loadAccessPin());
+  const [isSwitchingMode, setIsSwitchingMode] = useState<boolean>(false);
+  const [needsPin, setNeedsPin] = useState<boolean>(() => !initialConfig.pin);
   const [isCloudLoaded, setIsCloudLoaded] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
@@ -44,6 +64,8 @@ const Index = () => {
   const [activeTab, setActiveTab] = useState<'home' | 'codex' | 'manage'>('home');
   const [dismissedCompletion, setDismissedCompletion] = useState<boolean>(false);
 
+  const storageModeRef = useRef<StorageMode>(storageMode);
+  storageModeRef.current = storageMode;
   const usersRef = useRef<User[]>(users);
   usersRef.current = users;
   const accessPinRef = useRef<string>(accessPin);
@@ -77,6 +99,7 @@ const Index = () => {
 
   // 從 Cloudflare D1 載入所有玩家資料
   const loadFromCloud = useCallback(async (pinToUse?: string) => {
+    if (storageModeRef.current !== 'cloud') return;
     const pin = (pinToUse ?? accessPinRef.current).trim();
     if (!pin) {
       setNeedsPin(true);
@@ -89,6 +112,8 @@ const Index = () => {
 
     try {
       const cloudUsers = await fetchCloudUsers(pin);
+      if (storageModeRef.current !== 'cloud') return;
+
       saveAccessPin(pin);
       accessPinRef.current = pin;
       setAccessPin(pin);
@@ -102,6 +127,8 @@ const Index = () => {
       setIsCloudLoaded(true);
       setSaveStatus('saved');
     } catch (error) {
+      if (storageModeRef.current !== 'cloud') return;
+
       if (error instanceof UnauthorizedError) {
         clearAccessPin();
         accessPinRef.current = "";
@@ -121,7 +148,7 @@ const Index = () => {
   }, []);
 
   useEffect(() => {
-    if (accessPinRef.current) {
+    if (storageModeRef.current === 'cloud' && accessPinRef.current) {
       loadFromCloud(accessPinRef.current);
     }
   }, [loadFromCloud]);
@@ -136,13 +163,14 @@ const Index = () => {
   };
 
   // 立即將目前 users 寫入雲端
-  const flushToCloud = useCallback(async (keepalive = false) => {
-    if (!isCloudLoaded || !accessPinRef.current) return;
+  const flushToCloud = useCallback(async (keepalive = false): Promise<boolean> => {
+    if (storageModeRef.current !== 'cloud' || !isCloudLoaded || !accessPinRef.current) return true;
     setSaveStatus('saving');
     try {
       await saveCloudUsers(usersRef.current, accessPinRef.current, keepalive);
       hasUnsavedRef.current = false;
       setSaveStatus('saved');
+      return true;
     } catch (error) {
       if (error instanceof UnauthorizedError) {
         clearAccessPin();
@@ -151,23 +179,30 @@ const Index = () => {
         setIsCloudLoaded(false);
         setNeedsPin(true);
         setPinError("通行密碼已變更或失效，請重新輸入");
-        return;
+        return false;
       }
       console.error("Error saving users to cloud:", error);
       setSaveStatus('error');
       if (!keepalive) {
         toast.error("雲端儲存失敗，請點選左上角重試。");
       }
+      return false;
     }
   }, [isCloudLoaded]);
 
-  // 資料變動時自動儲存至 Cloudflare D1（防抖動 600ms）
+  // 資料變動時依目前儲存模式自動儲存（本機立即寫入 localStorage；雲端防抖動 600ms 上傳 D1）
   useEffect(() => {
-    if (!isCloudLoaded) return;
     if (skipNextSaveRef.current) {
       skipNextSaveRef.current = false;
       return;
     }
+
+    if (storageMode === 'local') {
+      saveLocalUsers(users);
+      return;
+    }
+
+    if (!isCloudLoaded) return;
 
     hasUnsavedRef.current = true;
     setSaveStatus('saving');
@@ -186,12 +221,16 @@ const Index = () => {
         saveTimerRef.current = null;
       }
     };
-  }, [users, isCloudLoaded, flushToCloud]);
+  }, [users, storageMode, isCloudLoaded, flushToCloud]);
 
-  // 切到背景或關閉分頁前立即補送尚未寫入的變更
+  // 切到背景或關閉分頁前立即補送尚未寫入的雲端變更
   useEffect(() => {
     const handleVisibility = () => {
-      if (document.visibilityState === "hidden" && hasUnsavedRef.current) {
+      if (
+        document.visibilityState === "hidden" &&
+        storageModeRef.current === 'cloud' &&
+        hasUnsavedRef.current
+      ) {
         if (saveTimerRef.current) {
           window.clearTimeout(saveTimerRef.current);
           saveTimerRef.current = null;
@@ -202,6 +241,130 @@ const Index = () => {
     document.addEventListener("visibilitychange", handleVisibility);
     return () => document.removeEventListener("visibilitychange", handleVisibility);
   }, [flushToCloud]);
+
+  // 切換至本機 localStorage 模式
+  const handleSwitchToLocal = async () => {
+    if (isSwitchingMode) return;
+    setIsSwitchingMode(true);
+    try {
+      if (storageModeRef.current === 'cloud' && isCloudLoaded && hasUnsavedRef.current) {
+        if (saveTimerRef.current) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        const flushed = await flushToCloud(false);
+        if (!flushed) {
+          toast.error("尚有雲端變更未儲存成功，已取消切換以防資料遺失");
+          return;
+        }
+      }
+
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+
+      saveStorageMode('local');
+      storageModeRef.current = 'local';
+      setStorageMode('local');
+      setIsCloudLoaded(false);
+      setLoadError(null);
+      setSaveStatus('saved');
+      hasUnsavedRef.current = false;
+
+      const localUsers = loadLocalUsers();
+      skipNextSaveRef.current = true;
+      setUsers(localUsers);
+      setSelectedUserId(localUsers.length > 0 ? localUsers[0].id : null);
+      setQuizState(null);
+      setShowHistory(false);
+      setShowStoryPlayer(false);
+      setActiveTab('home');
+      setDismissedCompletion(false);
+      toast.info("已切換至本機單機模式（進度僅存於此裝置）");
+    } finally {
+      setIsSwitchingMode(false);
+    }
+  };
+
+  // 切回雲端模式（有密碼直接載入，無密碼顯示輸入畫面）
+  const handleSwitchToCloud = () => {
+    if (isSwitchingMode) return;
+    if (storageModeRef.current === 'local') {
+      saveLocalUsers(usersRef.current);
+    }
+
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    hasUnsavedRef.current = false;
+
+    saveStorageMode('cloud');
+    storageModeRef.current = 'cloud';
+    setStorageMode('cloud');
+    setLoadError(null);
+    setPinError(null);
+    setIsCloudLoaded(false);
+    setQuizState(null);
+    setShowHistory(false);
+    setShowStoryPlayer(false);
+    setActiveTab('home');
+    setDismissedCompletion(false);
+
+    skipNextSaveRef.current = true;
+    setUsers([]);
+    setSelectedUserId(null);
+
+    const pin = accessPinRef.current.trim();
+    if (pin) {
+      setNeedsPin(false);
+      loadFromCloud(pin);
+    } else {
+      setNeedsPin(true);
+    }
+  };
+
+  // 鎖定雲端並清除本機記住的通行密碼
+  const handleLockCloud = async () => {
+    if (isSwitchingMode) return;
+    setIsSwitchingMode(true);
+    try {
+      if (storageModeRef.current === 'cloud' && isCloudLoaded && hasUnsavedRef.current) {
+        if (saveTimerRef.current) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        const flushed = await flushToCloud(false);
+        if (!flushed) {
+          toast.error("尚有雲端變更未儲存成功，已取消鎖定以防資料遺失");
+          return;
+        }
+      }
+
+      clearAccessPin();
+      accessPinRef.current = "";
+      setAccessPin("");
+      setPinInput("");
+      setPinError(null);
+      setLoadError(null);
+      setIsCloudLoaded(false);
+      setNeedsPin(true);
+      hasUnsavedRef.current = false;
+
+      skipNextSaveRef.current = true;
+      setUsers([]);
+      setSelectedUserId(null);
+      setQuizState(null);
+      setShowHistory(false);
+      setShowStoryPlayer(false);
+      setActiveTab('home');
+      setDismissedCompletion(false);
+      toast.info("已鎖定並清除此裝置記住的通行密碼");
+    } finally {
+      setIsSwitchingMode(false);
+    }
+  };
 
   const handleAddUser = (name: string) => {
     const newUser: User = {
@@ -472,50 +635,27 @@ const Index = () => {
   return (
     <div className="min-h-screen flex flex-col bg-background text-foreground">
       <header className="pt-8 pb-6 px-4 bg-black/40 border-b-4 border-primary relative">
-        {/* 雲端資料庫狀態指示 */}
-        {!needsPin && (
-          <button
-            onClick={() => {
+        {/* 儲存模式狀態與切換選單 */}
+        {(storageMode === 'local' || !needsPin) && (
+          <StorageModeMenu
+            storageMode={storageMode}
+            isCloudLoaded={isCloudLoaded}
+            hasAccessPin={Boolean(accessPin)}
+            loadError={loadError}
+            saveStatus={saveStatus}
+            isSwitching={isSwitchingMode}
+            isQuizActive={Boolean(quizState && !quizState.isComplete)}
+            onSwitchToLocal={handleSwitchToLocal}
+            onSwitchToCloud={handleSwitchToCloud}
+            onRetryCloud={() => {
               if (saveStatus === 'error') {
                 flushToCloud(false);
-              } else if (loadError) {
+              } else {
                 loadFromCloud();
               }
             }}
-            title={
-              saveStatus === 'error'
-                ? "雲端儲存失敗，點此重試"
-                : saveStatus === 'saving'
-                ? "正在儲存至雲端..."
-                : "資料已自動保存於雲端"
-            }
-            className={`absolute top-4 left-4 h-9 px-2.5 flex items-center gap-1.5 border-2 bg-black/60 rounded font-pixel text-[9px] transition-colors ${
-              saveStatus === 'error' || loadError
-                ? "border-red-400 text-red-300 hover:bg-red-500/20 cursor-pointer animate-pulse"
-                : saveStatus === 'saving'
-                ? "border-primary text-primary cursor-default"
-                : "border-green-500/70 text-green-400 cursor-default"
-            }`}
-          >
-            {saveStatus === 'saving' || (!isCloudLoaded && !loadError) ? (
-              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-            ) : saveStatus === 'error' || loadError ? (
-              <AlertTriangle className="w-3.5 h-3.5" />
-            ) : (
-              <Cloud className="w-3.5 h-3.5" />
-            )}
-            <span className="hidden sm:inline">
-              {loadError
-                ? "連線失敗"
-                : !isCloudLoaded
-                ? "載入中"
-                : saveStatus === 'saving'
-                ? "儲存中"
-                : saveStatus === 'error'
-                ? "重試儲存"
-                : "雲端已存"}
-            </span>
-          </button>
+            onLockCloud={handleLockCloud}
+          />
         )}
 
         {/* 音樂開關 */}
@@ -592,13 +732,13 @@ const Index = () => {
       )}
 
       <main className="flex-1 container max-w-4xl px-4 pb-12">
-        {needsPin ? (
+        {storageMode === 'cloud' && needsPin ? (
           <div className="max-w-md mx-auto mt-12 p-8 retro-border text-center space-y-5">
             <Lock className="w-10 h-10 text-primary mx-auto" />
             <div className="space-y-2">
-              <h2 className="font-pixel text-sm text-primary">冒險者通行密碼</h2>
+              <h2 className="font-pixel text-sm text-primary">冒險者通行密碼（雲端版）</h2>
               <p className="font-vt323 text-xl text-primary/70">
-                首次在此裝置登入請輸入通行密碼，驗證後將自動記住
+                首次在此裝置使用雲端同步請輸入通行密碼，驗證後將自動記住
               </p>
             </div>
             <form onSubmit={handlePinSubmit} className="space-y-4">
@@ -624,20 +764,50 @@ const Index = () => {
                 disabled={isVerifyingPin}
                 className="w-full retro-button py-3 text-xs disabled:opacity-50"
               >
-                {isVerifyingPin ? "驗證中..." : "進入冒險 [UNLOCK]"}
+                {isVerifyingPin ? "驗證中..." : "進入雲端冒險 [UNLOCK]"}
               </button>
             </form>
+
+            <div className="pt-4 border-t-2 border-primary/20 space-y-3">
+              <div className="space-y-1">
+                <p className="font-pixel text-[10px] text-sky-300">
+                  不知道通行密碼嗎？
+                </p>
+                <p className="font-vt323 text-lg text-primary/65 leading-snug">
+                  可直接切換至「本機單機版」遊玩，單字與紀錄將保存在這台裝置的瀏覽器中。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleSwitchToLocal}
+                disabled={isVerifyingPin || isSwitchingMode}
+                className="w-full retro-button py-2.5 text-xs flex items-center justify-center gap-2 border-sky-400/70 text-sky-300 hover:bg-sky-400 hover:text-black"
+              >
+                <HardDrive className="w-4 h-4" />
+                切換至本機單機版 [LOCAL MODE]
+              </button>
+            </div>
           </div>
-        ) : !isCloudLoaded ? (
+        ) : storageMode === 'cloud' && !isCloudLoaded ? (
           <div className="max-w-md mx-auto mt-12 p-8 retro-border text-center space-y-4">
             {loadError ? (
               <>
                 <AlertTriangle className="w-10 h-10 text-red-400 mx-auto" />
                 <p className="font-pixel text-xs text-red-400">無法連線至雲端資料庫</p>
                 <p className="font-vt323 text-lg text-primary/70">{loadError}</p>
-                <button onClick={() => loadFromCloud()} className="retro-button text-xs px-6 py-2">
-                  重新連線 [RETRY]
-                </button>
+                <div className="flex flex-col gap-2.5 pt-2">
+                  <button onClick={() => loadFromCloud()} className="retro-button text-xs px-6 py-2">
+                    重新連線 [RETRY]
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSwitchToLocal}
+                    className="retro-button text-xs px-6 py-2 flex items-center justify-center gap-2 border-sky-400/70 text-sky-300 hover:bg-sky-400 hover:text-black"
+                  >
+                    <HardDrive className="w-4 h-4" />
+                    先改用本機單機版 [LOCAL MODE]
+                  </button>
+                </div>
               </>
             ) : (
               <>
@@ -646,7 +816,26 @@ const Index = () => {
               </>
             )}
           </div>
-        ) : activeTab === 'codex' && selectedUser && !quizState && !showHistory ? (
+        ) : (
+          <>
+            {storageMode === 'local' && !quizState && (
+              <div className="mt-4 mb-2 px-3 py-2 border-2 border-sky-400/40 bg-sky-950/25 flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 font-vt323 text-lg text-sky-200">
+                  <HardDrive className="w-4 h-4 text-sky-300 shrink-0" />
+                  <span>目前為本機單機模式（進度僅存於此瀏覽器，不影響雲端資料）</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleSwitchToCloud}
+                  className="font-pixel text-[9px] px-2.5 py-1 border border-green-400/70 text-green-300 hover:bg-green-400 hover:text-black transition-colors flex items-center gap-1"
+                >
+                  <Cloud className="w-3 h-3" />
+                  {accessPin ? "切回雲端模式" : "切換雲端版"}
+                </button>
+              </div>
+            )}
+
+            {activeTab === 'codex' && selectedUser && !quizState && !showHistory ? (
           <SpiritCodex
             words={selectedUser.words}
             wordScores={selectedUser.wordScores}
@@ -752,6 +941,8 @@ const Index = () => {
             wordScores={selectedUser?.wordScores ?? {}}
             onAnswer={handleAnswer}
           />
+        )}
+          </>
         )}
       </main>
 
